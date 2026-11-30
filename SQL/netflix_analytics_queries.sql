@@ -1,7 +1,14 @@
 -- ==============================================================================
 -- NETFLIX CONTENT ANALYTICS DATABASE QUERIES
--- Database Dialect: ANSI SQL / PostgreSQL / MySQL / BigQuery
+-- Database Dialect: PostgreSQL / MySQL / BigQuery (ANSI-style SQL).
+--   Earlier versions used a dialect-only date-format function, which is
+--   not valid in MySQL or BigQuery; month names are now derived with a
+--   portable CASE expression.
 -- Data Model: Star Schema (Fact: Titles | Bridges: Genre, Country)
+--
+-- NOTE: duration_value means minutes for Movies and season count for
+-- TV Shows. Never average it across both types in one row — every query
+-- below groups or filters by type first.
 -- ==============================================================================
 
 -- ------------------------------------------------------------------------------
@@ -9,13 +16,13 @@
 -- ------------------------------------------------------------------------------
 
 -- Fact Table: Content Titles
-CREATE TABLE titles (
+CREATE TABLE IF NOT EXISTS titles (
     show_id VARCHAR(20) PRIMARY KEY,
     type VARCHAR(20),                      -- 'Movie' or 'TV Show'
     title VARCHAR(500),
     director VARCHAR(500),
     cast TEXT,
-    country VARCHAR(255),
+    country VARCHAR(255),                 -- comma-joined list, see country bridge
     date_added DATE,
     release_year INT,
     rating VARCHAR(50),                    -- 'TV-MA', 'TV-14', 'R', 'PG-13', etc.
@@ -26,7 +33,7 @@ CREATE TABLE titles (
 );
 
 -- Bridge Table: Genres (Normalized 1-to-Many)
-CREATE TABLE genre (
+CREATE TABLE IF NOT EXISTS genre (
     show_id VARCHAR(20),
     genre VARCHAR(100),
     PRIMARY KEY (show_id, genre),
@@ -34,19 +41,29 @@ CREATE TABLE genre (
 );
 
 -- Bridge Table: Countries (Normalized 1-to-Many)
-CREATE TABLE country (
+CREATE TABLE IF NOT EXISTS country (
     show_id VARCHAR(20),
     country VARCHAR(100),
     PRIMARY KEY (show_id, country),
     FOREIGN KEY (show_id) REFERENCES titles(show_id)
 );
 
+-- Indexes for the columns every analytical query filters or groups by.
+-- Run once after loading the tables. Re-running them errors in MySQL
+-- (drop the index first) and BigQuery has no secondary indexes at all,
+-- so skip this block there.
+CREATE INDEX idx_titles_type ON titles (type);
+CREATE INDEX idx_titles_year_added ON titles (year_added);
+CREATE INDEX idx_titles_date_added ON titles (date_added);
+CREATE INDEX idx_genre_genre ON genre (genre);
+CREATE INDEX idx_country_country ON country (country);
+
 -- ------------------------------------------------------------------------------
 -- 2. LIBRARY METRICS & CATALOG OVERVIEW
 -- ------------------------------------------------------------------------------
 
 -- Total Catalog Size and Format Split (Movies vs TV Shows)
-SELECT 
+SELECT
     COUNT(*) AS total_titles,
     SUM(CASE WHEN type = 'Movie' THEN 1 ELSE 0 END) AS total_movies,
     SUM(CASE WHEN type = 'TV Show' THEN 1 ELSE 0 END) AS total_tv_shows,
@@ -55,7 +72,8 @@ SELECT
 FROM titles;
 
 -- Average Movie Runtime & TV Show Season Distribution
-SELECT 
+-- (Grouped by type because duration_value has different units per type.)
+SELECT
     type,
     ROUND(AVG(duration_value), 2) AS avg_duration_metric,
     MIN(duration_value) AS min_duration,
@@ -68,8 +86,9 @@ GROUP BY type;
 -- ------------------------------------------------------------------------------
 
 -- Year-over-Year Catalog Additions (YoY Growth Rate)
+-- LAG() is computed once in the CTE and reused, instead of three times.
 WITH yearly_additions AS (
-    SELECT 
+    SELECT
         year_added,
         COUNT(*) AS titles_added,
         SUM(CASE WHEN type = 'Movie' THEN 1 ELSE 0 END) AS movies_added,
@@ -77,28 +96,44 @@ WITH yearly_additions AS (
     FROM titles
     WHERE year_added IS NOT NULL
     GROUP BY year_added
+),
+with_previous AS (
+    SELECT
+        year_added,
+        titles_added,
+        movies_added,
+        tv_shows_added,
+        LAG(titles_added, 1) OVER (ORDER BY year_added) AS prev_year_titles
+    FROM yearly_additions
 )
-SELECT 
+SELECT
     year_added,
     titles_added,
     movies_added,
     tv_shows_added,
-    LAG(titles_added, 1) OVER (ORDER BY year_added) AS prev_year_titles,
+    prev_year_titles,
     ROUND(
-        (titles_added - LAG(titles_added, 1) OVER (ORDER BY year_added)) * 100.0 / 
-        NULLIF(LAG(titles_added, 1) OVER (ORDER BY year_added), 0), 2
+        (titles_added - prev_year_titles) * 100.0 /
+        NULLIF(prev_year_titles, 0), 2
     ) AS yoy_growth_pct
-FROM yearly_additions
+FROM with_previous
 ORDER BY year_added DESC;
 
 -- Release Month Seasonality (When does Netflix release content?)
-SELECT 
+-- Month names via CASE so the query runs in PostgreSQL, MySQL and
+-- BigQuery alike (the old date-format call was PostgreSQL/Oracle-only).
+SELECT
     EXTRACT(MONTH FROM date_added) AS release_month,
-    TO_CHAR(date_added, 'Mon') AS month_name,
+    CASE EXTRACT(MONTH FROM date_added)
+        WHEN 1 THEN 'Jan' WHEN 2 THEN 'Feb' WHEN 3 THEN 'Mar'
+        WHEN 4 THEN 'Apr' WHEN 5 THEN 'May' WHEN 6 THEN 'Jun'
+        WHEN 7 THEN 'Jul' WHEN 8 THEN 'Aug' WHEN 9 THEN 'Sep'
+        WHEN 10 THEN 'Oct' WHEN 11 THEN 'Nov' WHEN 12 THEN 'Dec'
+    END AS month_name,
     COUNT(*) AS content_released_count
 FROM titles
 WHERE date_added IS NOT NULL
-GROUP BY EXTRACT(MONTH FROM date_added), TO_CHAR(date_added, 'Mon')
+GROUP BY EXTRACT(MONTH FROM date_added)
 ORDER BY content_released_count DESC;
 
 -- ------------------------------------------------------------------------------
@@ -106,7 +141,8 @@ ORDER BY content_released_count DESC;
 -- ------------------------------------------------------------------------------
 
 -- Top 15 Content-Producing Countries
-SELECT 
+-- 'Unknown' is an imputation marker in the bridge table, not a country.
+SELECT
     c.country,
     COUNT(DISTINCT t.show_id) AS total_titles,
     COUNT(DISTINCT CASE WHEN t.type = 'Movie' THEN t.show_id END) AS movies_produced,
@@ -123,7 +159,7 @@ LIMIT 15;
 -- ------------------------------------------------------------------------------
 
 -- Top 20 Content Genres Across Library
-SELECT 
+SELECT
     g.genre,
     COUNT(DISTINCT t.show_id) AS total_titles_in_genre,
     ROUND(COUNT(DISTINCT t.show_id) * 100.0 / (SELECT COUNT(*) FROM titles), 2) AS genre_penetration_pct
@@ -134,7 +170,7 @@ ORDER BY total_titles_in_genre DESC
 LIMIT 20;
 
 -- Content Rating Distribution by Content Type (Maturity Breakdown)
-SELECT 
+SELECT
     rating,
     COUNT(*) AS total_count,
     SUM(CASE WHEN type = 'Movie' THEN 1 ELSE 0 END) AS movie_count,
@@ -145,20 +181,22 @@ GROUP BY rating
 ORDER BY total_count DESC;
 
 -- Multi-Season vs Single-Season TV Shows
-SELECT 
-    CASE 
-        WHEN duration_value = 1 THEN '1 Season (Limited Series/Debut)'
-        WHEN duration_value <= 3 THEN '2-3 Seasons (Renewed)'
-        ELSE '4+ Seasons (Flagship Franchise)'
-    END AS series_longevity,
+-- The longevity bucket is computed once in a CTE instead of repeating
+-- the same CASE expression in both SELECT and GROUP BY.
+WITH bucketed AS (
+    SELECT
+        CASE
+            WHEN duration_value = 1 THEN '1 Season (Limited Series/Debut)'
+            WHEN duration_value <= 3 THEN '2-3 Seasons (Renewed)'
+            ELSE '4+ Seasons (Flagship Franchise)'
+        END AS series_longevity
+    FROM titles
+    WHERE type = 'TV Show'
+)
+SELECT
+    series_longevity,
     COUNT(*) AS show_count,
     ROUND(COUNT(*) * 100.0 / (SELECT COUNT(*) FROM titles WHERE type = 'TV Show'), 2) AS pct_of_tv_catalog
-FROM titles
-WHERE type = 'TV Show'
-GROUP BY 
-    CASE 
-        WHEN duration_value = 1 THEN '1 Season (Limited Series/Debut)'
-        WHEN duration_value <= 3 THEN '2-3 Seasons (Renewed)'
-        ELSE '4+ Seasons (Flagship Franchise)'
-    END
+FROM bucketed
+GROUP BY series_longevity
 ORDER BY show_count DESC;
